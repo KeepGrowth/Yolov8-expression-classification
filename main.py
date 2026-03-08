@@ -1,20 +1,103 @@
 import os
 import sys
+import time
 from collections import Counter
 from datetime import datetime
 from typing import List, Dict, Any
 
+import cv2
+import numpy as np
 # 【重要修正】在 PySide6 (Qt6) 中，QAction 必须从 QtGui 导入
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QMenuBar, QMenu,
                                QLabel, QPushButton, QFrame, QTextEdit,
                                QGroupBox, QFileDialog, QMessageBox, QStatusBar,
                                QProgressBar, QSizePolicy, QDialog, QFormLayout, QDoubleSpinBox)
-from PySide6.QtGui import QAction, QFont, QIcon, QColor, QPalette, QPixmap
-from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtGui import QAction, QFont, QIcon, QColor, QPalette, QPixmap, QImage
+from PySide6.QtCore import Qt, QTimer, QSize, QThread, Signal
 
 from scripts import use_model
-from scripts.use_model import single_predict
+from scripts.use_model import single_predict, single_video_predict
+
+
+class CameraThread(QThread):
+    """
+    后台线程：负责从摄像头捕获视频帧并发出信号。
+    """
+    # 定义信号：发送处理好的 QImage 给主线程
+    frame_ready = Signal(QImage)
+    # 定义信号：发送状态信息（如错误、停止）
+    status_signal = Signal(str)
+
+    def __init__(self, camera_id=3):
+        super().__init__()
+        self.camera_id = camera_id
+        self.cap = None
+        self._running = False
+        self._paused = False
+
+    def run(self):
+        """线程启动后自动执行的方法"""
+        self._running = True
+
+        # 初始化摄像头
+        # 0 通常是默认摄像头，如果是笔记本可能也是 0，外置可能是 1
+        self.cap = cv2.VideoCapture(self.camera_id)
+
+        if not self.cap.isOpened():
+            self.status_signal.emit(f"❌ 无法打开摄像头设备 (ID: {self.camera_id})")
+            self._running = False
+            return
+
+        # 设置分辨率 (可选，提高性能)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+        self.status_signal.emit("✅ 摄像头已启动")
+
+        while self._running:
+            if self._paused:
+                self.msleep(100)  # 暂停时休眠，减少 CPU 占用
+                continue
+            time.sleep(3)
+            ret, frame = self.cap.read()
+            if not ret:
+                self.status_signal.emit("⚠️ 读取摄像头帧失败")
+                break
+
+            # --- 格式转换 (OpenCV BGR -> Qt RGB) ---
+            # OpenCV 默认是 BGR 格式，Qt 需要 RGB
+            rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+            # 获取尺寸
+            h, w, ch = rgb_image.shape
+
+            # 创建 QImage 对象
+            # bytes_per_line = 3 * w (RGB 每个像素3字节)
+            q_image = QImage(rgb_image.data, w, h, 3 * w, QImage.Format_RGB888)
+
+            # 发送信号
+            self.frame_ready.emit(q_image)
+
+            # 稍微控制一下帧率，避免占用过高 CPU (可选，通常不需要)
+            # self.msleep(1)
+
+        # 清理资源
+        self.stop()
+
+    def stop(self):
+        """安全停止线程"""
+        self._running = False
+        if self.cap:
+            self.cap.release()
+            self.cap = None
+        self.wait()  # 等待线程彻底结束
+
+    def pause(self):
+        self._paused = True
+
+    def resume(self):
+        self._paused = False
 
 
 class LogConsole(QTextEdit):
@@ -178,6 +261,10 @@ class MainWindow(QMainWindow):
 
         # 默认权重
         self.model = None
+
+        # 摄像头相关变量
+        self.camera_thread = None
+        self.is_camera_open = False
 
         self.log("系统启动成功...")
         self.log("等待加载模型权重 (.pt)...")
@@ -391,19 +478,30 @@ class MainWindow(QMainWindow):
             "QLabel { background-color: #1a1a1a; border: 2px solid #4CAF50; color: #4CAF50; font-size: 18px; font-weight: bold; }")
 
     def open_camera(self):
-        """
-        处理“打开摄像头”菜单动作。
+        """打开摄像头并开启实时检测"""
+        if self.is_camera_open:
+            self.log("⚠️ 摄像头已经在运行中")
+            return
 
-        模拟摄像头初始化过程，更新中央显示区域的文本和样式。
-        实际项目中需在此处启动 OpenCV 视频捕获线程。
-
-        Returns:
-            None
-        """
-        self.log("正在初始化摄像头设备...")
-        self.display_label.setText("📷 摄像头画面流\n(此处将集成 OpenCV + QThread 实时渲染)")
+        self.log("📷 正在初始化摄像头并启动实时检测...")
+        self.display_label.setText("⏳ 正在连接摄像头...\n请稍候")
         self.display_label.setStyleSheet(
-            "QLabel { background-color: #000; color: #0f0; border: none; font-size: 14px; }")
+            "QLabel { background-color: #222; color: #fff; border: 1px solid #555; font-size: 14px; }"
+        )
+
+        # 1. 创建线程 (ID 请根据实际情况修改，通常 0 是内置，1 是外接)
+        self.camera_thread = CameraThread(camera_id=1)
+
+        # 2. 连接信号
+        # 关键变化：收到帧后，直接送入 handle_frame_and_detect 处理
+        self.camera_thread.frame_ready.connect(self.handle_frame_and_detect)
+        self.camera_thread.status_signal.connect(self.log)
+
+        # 3. 启动
+        self.camera_thread.start()
+        self.is_camera_open = True
+
+        self.log("✅ 实时检测已启动 (3秒检测一次)")
 
     def open_image(self):
         """
@@ -555,8 +653,14 @@ class MainWindow(QMainWindow):
 
             # 存储视频路径供后续线程使用
             self.current_video_path = file_path
-
-            # todo:点击“开始检测”按钮时，应在此处启动 VideoThread(self.current_video_path)
+            results_iter = single_video_predict(self.model, video_path=self.current_video_path)
+            for result in results_iter:
+                data = self.extract_detection_details(result)
+                self.stats_panel.lbl_total.setText(f"{data['total_count']}")
+                self.stats_panel.lbl_time.setText(f"耗时:{data['time_ms']}ms")
+                self.stats_panel.lbl_cats.setText(f"{data['class_counts']}")
+            self.log(
+                r"检测完毕！存储路径为：D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\models\runs\detect")
 
     def show_about(self):
         """
@@ -588,6 +692,9 @@ class MainWindow(QMainWindow):
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             self.log("系统正在安全关闭...")
+            if self.is_camera_open:
+                self.log("检测到窗口关闭，正在清理摄像头资源...")
+                self.close_camera()
             event.accept()
         else:
             event.ignore()
@@ -728,6 +835,109 @@ class MainWindow(QMainWindow):
             # 可以在这里打印日志 self.log(f"提取数据出错: {e}")
 
         return result_data
+
+    # 摄像头方法
+    def close_camera(self):
+        if not self.is_camera_open:
+            return
+        self.log("🛑 停止实时检测与摄像头...")
+        if self.camera_thread:
+            self.camera_thread.stop()
+            try:
+                self.camera_thread.frame_ready.disconnect(self.handle_frame_and_detect)
+                self.camera_thread.status_signal.disconnect(self.log)
+            except:
+                pass
+            self.camera_thread = None
+
+        self.display_label.clear()
+        self.display_label.setText("📷 已关闭")
+        self.is_camera_open = False
+        # 清空统计
+        self.lbl_total.setText("0")
+        self.lbl_stats.setText("-")
+
+    def handle_frame_and_detect(self, q_image: QImage):
+        """
+        核心流程：接收帧 -> YOLO 推理 -> 绘制边框 -> 更新 UI
+        """
+        # --- 步骤 1: 格式转换 (QImage -> OpenCV BGR) ---
+        # 为了传给 YOLO，我们需要 numpy 数组
+        width = q_image.width()
+        height = q_image.height()
+        ptr = q_image.bits()
+
+        # 转换为 numpy (RGB)
+        img_rgb = np.array(ptr).reshape(height, width, 3)
+        # 转为 BGR (OpenCV/YOLO 标准)
+        frame_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+
+        # --- 步骤 2: 执行 YOLO 推理 ---
+        try:
+            # 假设 self.model 已经加载 (yolo = YOLO('model.pt'))
+            # verbose=False 避免控制台刷屏
+            results = self.model.predict(source=frame_bgr, verbose=False, conf=0.25)
+
+            # 提取数据 (调用你之前封装好的方法)
+            # 注意：你的 extract_detection_details 可能需要微调以接受单张图的 results
+            data = self.extract_detection_details(results)
+
+            # 更新统计 UI (总数、类别等)
+            if data['success']:
+                self.stats_panel.lbl_total.setText(str(data['total_count']))
+                self.stats_panel.lbl_time.setText(f"{data['time_ms']:.1f} ms")
+
+                stats_str = ", ".join([f"{k}: {v}" for k, v in data['class_counts'].items()])
+                self.log(stats_str if stats_str else "无目标")
+
+                # 记录日志 (可选，太频繁会卡，建议只在数量变化时打印，或者降低日志频率)
+                # if data['total_count'] > 0:
+                #     self.log(f"检测到 {data['total_count']} 个目标")
+            else:
+                self.log("解析错误")
+
+        except Exception as e:
+            self.log(f"❌ 检测异常：{e}")
+            data = {'targets': []}  # 出错时设为空
+
+        # --- 步骤 3: 在图像上绘制边框 (Drawing) ---
+        # 我们在 numpy (BGR) 上画图，然后再转回 Qt 显示
+        display_frame = frame_bgr.copy()
+
+        if data.get('targets'):
+            for target in data['targets']:
+                bbox = target['bbox']
+                x1, y1, x2, y2 = int(bbox['x1']), int(bbox['y1']), int(bbox['x2']), int(bbox['y2'])
+                name = target['class_name']
+                conf = target['confidence_percent']
+
+                # 随机颜色或固定颜色 (这里用绿色)
+                color = (0, 255, 0)
+                thickness = 2
+
+                # 画矩形
+                cv2.rectangle(display_frame, (x1, y1), (x2, y2), color, thickness)
+
+                # 画标签背景
+                label_text = f"{name} {conf}"
+                (text_w, text_h), baseline = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)
+                cv2.rectangle(display_frame, (x1, y1 - text_h - 5), (x1 + text_w, y1), color, -1)
+
+                # 画文字 (白色)
+                cv2.putText(display_frame, label_text, (x1, y1 - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
+
+        # --- 步骤 4: 转换回 QImage 并显示 ---
+        # BGR -> RGB
+        display_rgb = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = display_rgb.shape
+        q_result_image = QImage(display_rgb.data, w, h, 3 * w, QImage.Format_RGB888)
+
+        # 更新 Label
+        pixmap = QPixmap.fromImage(q_result_image)
+        # 自适应缩放
+        scaled_pixmap = pixmap.scaled(self.display_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.display_label.setPixmap(scaled_pixmap)
 
 
 if __name__ == "__main__":

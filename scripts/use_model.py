@@ -30,37 +30,47 @@ def single_predict(model: YOLO, image_path: str,
 
 
 # 单个视频预测
-def single_video_predict(model: YOLO, video_path, save_result=True, show_result=True, stream=True):
+def single_video_predict(model: YOLO, video_path, save_result=True, show_result=True, stream=True, conf=0.8, iou=0.6):
     """
-    处理视频预测。
+    处理视频预测 (生成器版本)。
+    每处理完一帧，立即 yield 返回该帧的结果对象。
 
     参数:
     - model: 加载好的 YOLO 模型
     - video_path: 视频文件路径
-    - save_result: 是否保存带检测框的新视频 (默认保存在 runs/detect/predict/)
-    - show_result: 是否实时弹出窗口显示 (需要本地有图形界面)
+    - save_result: 是否保存带检测框的新视频
+    - show_result: 是否实时弹出窗口显示 (注意：如果这里 show=True，YOLO 会自己弹窗，同时你也能拿到结果)
+    - stream: 必须为 True 以启用逐帧处理
+    - conf: 置信度阈值
+    - iou: IoU 阈值
+
+    Yield:
+    - result: 单帧的检测结果对象 (ultralytics.engine.results.Results)
     """
 
     # 执行预测
+    # 注意：stream=True 是必须的，这样 results 才是生成器
     results = model.predict(
         project=r"D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\models\runs\detect",
         source=video_path,
-        save=save_result,  # 如果为 True，会自动保存结果视频
-        show=show_result,  # 如果为 True，会弹出窗口实时显示
-        stream=stream  # 【重要】对于长视频，建议开启 stream 模式，节省内存
+        save=save_result,
+        show=show_result,
+        stream=stream,
+        conf=conf,
+        iou=iou,
+        name="video_detect",
+        exist_ok=True
     )
 
-    # 如果开启了 stream=True，results 是一个生成器 (generator)，需要遍历
-    if stream:
-        print("开始处理视频帧...")
-        for result in results:
-            # 在这里可以处理每一帧的结果
-            # 例如：result.boxes, result.plot() 等
-            pass
-        print("视频处理完成。")
-    save_path = r"D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\models\runs\detect\predict"
+    print("🎬 开始逐帧产出检测结果...")
 
-    return results, save_path
+    # 遍历生成器并逐个 yield 出去
+    for result in results:
+        # 【关键修改】不再 pass，而是 yield 当前帧的结果
+        yield result
+
+    print("✅ 视频所有帧处理完毕。")
+    # 函数结束时自动抛出 StopIteration，循环自然结束
 
 
 # 图片文件夹批量预测

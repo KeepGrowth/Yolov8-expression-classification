@@ -22,4 +22,4 @@ results = model.train(
 metrics = model.val()
 
 # 4. 使用新模型进行预测
-results = model("path/to/test_image.jpg")
+results = model(r"D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\data\images\train\1696670622333.jpg")

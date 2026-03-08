@@ -1,38 +1,749 @@
-from ultralytics import YOLO
+import os
+import sys
+from collections import Counter
+from datetime import datetime
+from typing import List, Dict, Any
 
-# 加载模型
-yolo = YOLO("models/weights/yolov8n.pt", task="detect")
+# 【重要修正】在 PySide6 (Qt6) 中，QAction 必须从 QtGui 导入
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+                               QHBoxLayout, QMenuBar, QMenu,
+                               QLabel, QPushButton, QFrame, QTextEdit,
+                               QGroupBox, QFileDialog, QMessageBox, QStatusBar,
+                               QProgressBar, QSizePolicy, QDialog, QFormLayout, QDoubleSpinBox)
+from PySide6.QtGui import QAction, QFont, QIcon, QColor, QPalette, QPixmap
+from PySide6.QtCore import Qt, QTimer, QSize
 
-# 执行推理
-results = yolo(source="1.png")
+from scripts import use_model
+from scripts.use_model import single_predict
 
-# 遍历结果（即使只有一张图，results 也是一个列表）
-for result in results:
-    # 获取检测到的框信息
-    boxes = result.boxes
 
-    if len(boxes) == 0:
-        print("未检测到任何物体。")
-        continue
+class LogConsole(QTextEdit):
+    """
+    自定义日志控制台组件。
 
-    # 获取类别索引 (cls) 和 类别名称 (names)
-    # result.names 是一个字典 {0: 'person', 1: 'bicycle', ...}
-    class_names_dict = result.names
+    继承自 QTextEdit，配置为只读模式，采用深色终端风格配色。
+    支持自动滚动到最新日志，并带有时间戳格式化功能。
 
-    for box in boxes:
-        # 获取类别索引 (tensor 转 int)
-        cls_id = int(box.cls[0])
+    Attributes:
+        None
 
-        # 通过索引获取名称
-        class_name = class_names_dict[cls_id]
+    Example:
+        console = LogConsole()
+        console.append_log("系统启动成功")
+    """
 
-        # 获取置信度
-        conf = float(box.conf[0])
+    def __init__(self):
+        """
+        初始化日志控制台。
 
-        # 获取坐标 (可选)
-        # xyxy = box.xyxy[0].tolist()
+        设置只读属性、字体样式（Consolas）、背景颜色及滚动条样式。
+        """
+        super().__init__()
+        self.setReadOnly(True)
+        self.setFont(QFont("Consolas", 9))
+        self.setStyleSheet("""
+            QTextEdit {
+                background-color: #1e1e1e;
+                color: #00ff00;
+                border: 1px solid #444;
+                border-radius: 4px;
+                padding: 5px;
+            }
+            QScrollBar:vertical {
+                background: #333; width: 10px; border-radius: 5px;
+            }
+            QScrollBar::handle:vertical {
+                background: #555; border-radius: 5px; min-height: 20px;
+            }
+        """)
 
-        print(f"检测到: {class_name}, 置信度: {conf:.2f}")
+    def append_log(self, message):
+        """
+        向控制台追加一条带时间戳的日志消息，并自动滚动到底部。
 
-# 如果你想看所有结果的详细摘要，也可以直接打印 result.summary()
-# print(results[0].summary())
+        Args:
+            message (str): 要显示的日志内容字符串。
+
+        Returns:
+            None
+        """
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        # 使用 HTML 标签区分时间戳颜色
+        html_message = f"<span style='color:#888;'>[{timestamp}]</span> {message}"
+        self.append(html_message)
+        self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+
+
+class StatsPanel(QWidget):
+    """
+    右侧统计信息面板组件。
+
+    包含三个主要部分：检测总数看板、分类明细列表、性能监控指标（FPS/耗时）。
+    采用垂直布局，实时更新数据展示。
+
+    Attributes:
+        lbl_total (QLabel): 显示检测总数的标签。
+        lbl_cats (QLabel): 显示各类别数量的标签。
+        lbl_fps (QLabel): 显示帧率的标签。
+        lbl_time (QLabel): 显示推理耗时的标签。
+    """
+
+    def __init__(self):
+        """
+        初始化统计面板及其子控件。
+
+        构建总数、分类、性能三个 GroupBox 并添加到主布局中。
+        """
+        super().__init__()
+        self.init_ui()
+
+    def init_ui(self):
+        """
+        构建统计面板的用户界面布局。
+
+        创建并配置所有 QLabel 和 QGroupBox，设置样式表以美化显示效果。
+        包括大号数字显示、分类列表格式化及性能指标颜色区分。
+
+        Returns:
+            None
+        """
+        layout = QVBoxLayout()
+        layout.setSpacing(12)
+
+        # 1. 总数量看板
+        total_group = QGroupBox("📦 检测总数")
+        total_layout = QVBoxLayout()
+        self.lbl_total = QLabel("0")
+        self.lbl_total.setAlignment(Qt.AlignCenter)
+        self.lbl_total.setFont(QFont("Arial", 28, QFont.Bold))
+        self.lbl_total.setStyleSheet("color: #4CAF50; padding: 10px;")
+
+        total_layout.addWidget(self.lbl_total)
+        total_group.setLayout(total_layout)
+
+        # 2. 分类明细
+        cat_group = QGroupBox("📋 分类明细")
+        cat_layout = QVBoxLayout()
+        self.lbl_cats = QLabel("box:0\nparcel:0")
+        self.lbl_cats.setFont(QFont("Microsoft YaHei", 10))
+        self.lbl_cats.setStyleSheet("color: #ddd; line-height: 1.6;")
+        cat_layout.addWidget(self.lbl_cats)
+        cat_group.setLayout(cat_layout)
+
+        # 3. 性能监控
+        perf_group = QGroupBox("⚡ 性能监控")
+        perf_layout = QVBoxLayout()
+        self.lbl_time = QLabel("耗时:00ms")
+        self.lbl_time.setStyleSheet("color: #FF9800; font-size: 12px;")
+        perf_layout.addWidget(self.lbl_time)
+        perf_group.setLayout(perf_layout)
+
+        layout.addWidget(total_group)
+        layout.addWidget(cat_group)
+        layout.addWidget(perf_group)
+        layout.addStretch()
+        self.setLayout(layout)
+
+
+class MainWindow(QMainWindow):
+    """
+    快递分类管理系统的主窗口类。
+
+    继承自 QMainWindow，整合了菜单栏、中心工作区（视频显示+控制条）
+    和右侧信息面板（统计+日志）。实现了系统的核心交互逻辑框架。
+
+    Attributes:
+        display_label (QLabel): 用于显示视频流或图像的中央标签。
+        stats_panel (StatsPanel): 右侧统计面板实例。
+        log_console (LogConsole): 日志控制台实例。
+        btn_start (QPushButton): 开始检测按钮。
+        btn_stop (QPushButton): 停止检测按钮。
+    """
+
+    def __init__(self):
+        """
+        初始化主窗口。
+
+        设置窗口标题、大小、基础样式，并依次调用初始化方法
+        构建菜单、中心部件和状态栏。记录初始启动日志。
+        """
+        super().__init__()
+        self.setWindowTitle("基于 YOLOv8 的快递分类管理系统 v2.0")
+        self.resize(1300, 800)
+        self.setStyleSheet("background-color: #2b2b2b; color: #ffffff;")
+
+        self.init_menu_bar()
+        self.init_central_widget()
+        self.init_status_bar()
+
+        # 默认权重
+        self.model = None
+
+        self.log("系统启动成功...")
+        self.log("等待加载模型权重 (.pt)...")
+
+    def init_menu_bar(self):
+        """
+        初始化顶部菜单栏。
+
+        创建“文件”、“模型”、“设置”、“帮助”四个主菜单，
+        添加相应的 QAction 动作项（如打开图片、加载模型、退出等），
+        并绑定对应的槽函数信号。应用自定义 QSS 样式美化菜单。
+
+        Returns:
+            None
+        """
+        menubar = self.menuBar()
+        menubar.setStyleSheet("""
+            QMenuBar { background-color: #333; color: white; border-bottom: 1px solid #444; }
+            QMenuBar::item { padding: 5px 10px; }
+            QMenuBar::item:selected { background-color: #555; }
+            QMenu { background-color: #333; color: white; border: 1px solid #555; }
+            QMenu::item { padding: 5px 20px; }
+            QMenu::item:selected { background-color: #4CAF50; color: white; }
+        """)
+
+        # --- 文件菜单 ---
+        file_menu = menubar.addMenu("文件 (&F)")
+        self.act_open_img = QAction("📂 打开图片", self)
+        self.act_open_vid = QAction("🎬 打开视频", self)
+        self.act_open_cam = QAction("📷 打开摄像头", self)
+        self.act_batch = QAction("📑 批量处理", self)
+        self.act_exit = QAction("❌ 退出系统", self)
+
+        file_menu.addAction(self.act_open_img)
+        file_menu.addAction(self.act_open_vid)
+        file_menu.addAction(self.act_open_cam)
+        file_menu.addAction(self.act_batch)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_exit)
+
+        # --- 模型菜单 ---
+        model_menu = menubar.addMenu("模型 (&M)")
+        self.act_load_model = QAction("⬇️ 加载模型权重 (.pt)", self)
+        model_menu.addAction(self.act_load_model)
+
+        # --- 帮助菜单 ---
+        help_menu = menubar.addMenu("帮助 (&H)")
+        self.act_about = QAction("ℹ️ 关于系统", self)
+        help_menu.addAction(self.act_about)
+
+        # 绑定信号与槽
+        self.act_load_model.triggered.connect(self.load_model)
+        self.act_open_cam.triggered.connect(self.open_camera)
+        self.act_open_img.triggered.connect(self.open_image)
+        self.act_open_vid.triggered.connect(self.open_video)
+        self.act_exit.triggered.connect(self.close)
+        self.act_about.triggered.connect(self.show_about)
+
+    def init_central_widget(self):
+        """
+        初始化中心工作区和右侧信息面板。
+
+        构建主布局（QHBoxLayout），左侧为视频显示区 + 底部控制条（占 70%），
+        右侧为统计面板 + 日志窗口（占 30%）。
+        设置所有子控件的样式、大小策略和初始文本。
+
+        Returns:
+            None
+        """
+        central_widget = QWidget()
+        main_layout = QHBoxLayout(central_widget)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # === 左侧/中部工作区 (70%) ===
+        work_area = QWidget()
+        work_layout = QVBoxLayout(work_area)
+        work_layout.setContentsMargins(15, 15, 15, 15)
+        work_layout.setSpacing(15)
+
+        # 1. 视频/图像显示区域
+        self.display_label = QLabel("欢迎使用快递分类系统\n请点击上方菜单 [模型] -> [加载模型权重] 开始")
+        self.display_label.setAlignment(Qt.AlignCenter)
+        self.display_label.setStyleSheet("""
+            QLabel {
+                background-color: #1a1a1a;
+                border: 2px dashed #555;
+                border-radius: 8px;
+                color: #888;
+                font-size: 16px;
+            }
+        """)
+        self.display_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.display_label.setMinimumHeight(450)
+        work_layout.addWidget(self.display_label, stretch=1)
+
+        # 2. 底部控制条
+        control_frame = QFrame()
+        control_frame.setStyleSheet("background-color: #333; border-radius: 8px; padding: 5px;")
+        control_layout = QHBoxLayout(control_frame)
+        control_layout.setContentsMargins(10, 8, 10, 8)
+
+        btn_common_style = """
+            QPushButton {
+                background-color: #444; color: white; border: none; 
+                padding: 8px 16px; border-radius: 4px; font-weight: bold; font-size: 13px;
+            }
+            QPushButton:hover { background-color: #555; }
+            QPushButton:pressed { background-color: #333; }
+        """
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(6)
+        self.progress_bar.setStyleSheet("""
+            QProgressBar { background-color: #555; border-radius: 3px; }
+            QProgressBar::chunk { background-color: #4CAF50; border-radius: 3px; }
+        """)
+        control_layout.addWidget(self.progress_bar, stretch=1)
+
+        work_layout.addWidget(control_frame)
+        main_layout.addWidget(work_area, stretch=3)
+
+        # === 右侧信息面板 (30%) ===
+        right_panel = QFrame()
+        right_panel.setStyleSheet("background-color: #2b2b2b; border-left: 1px solid #444;")
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(15, 15, 15, 15)
+        right_layout.setSpacing(15)
+
+        self.stats_panel = StatsPanel()
+        right_layout.addWidget(self.stats_panel)
+
+        log_group = QGroupBox("📝 系统运行日志")
+        log_group.setStyleSheet("QGroupBox { font-weight: bold; color: #aaa; }")
+        log_layout = QVBoxLayout()
+        self.log_console = LogConsole()
+        log_layout.addWidget(self.log_console)
+        log_group.setLayout(log_layout)
+        right_layout.addWidget(log_group, stretch=1)
+
+        main_layout.addWidget(right_panel, stretch=1)
+        self.setCentralWidget(central_widget)
+
+    def init_status_bar(self):
+        """
+        初始化底部状态栏。
+
+        创建 QStatusBar 对象，设置默认样式和初始提示消息。
+        用于显示简短的系统状态、当前操作提示或错误信息。
+
+        Returns:
+            None
+        """
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.setStyleSheet("QStatusBar { background-color: #333; color: #aaa; }")
+        self.status_bar.showMessage("就绪 | 模型状态：未加载 | 设备：CPU")
+
+    def log(self, message):
+        """
+        统一的日志记录接口。
+
+        将消息同时输出到右侧的日志控制台（带时间戳）和底部状态栏（短暂显示）。
+
+        Args:
+            message (str): 需要记录的日志内容。
+
+        Returns:
+            None
+        """
+        self.log_console.append_log(message)
+        self.status_bar.showMessage(message, 4000)
+
+    def load_model(self):
+        """
+        处理“加载模型”菜单动作。
+
+        弹出文件选择对话框让用户选择 .pt 权重文件。
+        选择后模拟加载过程（更新进度条和日志），实际项目中需在此处调用 YOLO 模型加载逻辑。
+
+        Returns:
+            None
+        """
+        file_path, _ = QFileDialog.getOpenFileName(self, "选择模型权重文件", "", "PyTorch Models (*.pt)")
+        if file_path:
+            self.log(f"正在加载模型：{file_path} ...")
+            self.model = use_model.load_model(file_path)
+            self.progress_bar.setValue(50)
+            # 模拟异步加载延迟
+            QTimer.singleShot(800, lambda: self.finish_loading(file_path))
+
+    def finish_loading(self, path):
+        """
+        完成模型加载后的回调处理。
+
+        更新进度条至 100%，修改界面状态提示模型已就绪，
+        并更改显示区域的样式以表示激活状态。
+
+        Args:
+            path (str): 已加载的模型文件路径。
+
+        Returns:
+            None
+        """
+        self.progress_bar.setValue(100)
+        self.log("✅ 模型加载成功！系统已就绪。")
+        self.status_bar.showMessage(f"模型已加载：{path.split('/')[-1]}")
+        self.display_label.setText("模型已就绪\n请点击 [开始检测] 或打开摄像头")
+        self.display_label.setStyleSheet(
+            "QLabel { background-color: #1a1a1a; border: 2px solid #4CAF50; color: #4CAF50; font-size: 18px; font-weight: bold; }")
+
+    def open_camera(self):
+        """
+        处理“打开摄像头”菜单动作。
+
+        模拟摄像头初始化过程，更新中央显示区域的文本和样式。
+        实际项目中需在此处启动 OpenCV 视频捕获线程。
+
+        Returns:
+            None
+        """
+        self.log("正在初始化摄像头设备...")
+        self.display_label.setText("📷 摄像头画面流\n(此处将集成 OpenCV + QThread 实时渲染)")
+        self.display_label.setStyleSheet(
+            "QLabel { background-color: #000; color: #0f0; border: none; font-size: 14px; }")
+
+    def open_image(self):
+        """
+        [PySide6] 处理“打开图片”菜单动作。
+        流程：
+        1. 弹出对话框选择图片。
+        2. 显示原始图片 (让用户确认)。
+        3. 执行模型检测 (single_predict)。
+        4. 自动加载并显示带有检测框的结果图片。
+        """
+        # 1. 弹出文件选择对话框
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择检测图片",
+            "",
+            "Image Files (*.jpg *.jpeg *.png *.bmp *.webp)"
+        )
+
+        if not file_path:
+            return
+
+        self.log(f"正在加载图片：{file_path} ...")
+
+        try:
+            # --- 第一步：加载并显示原始图片 ---
+            original_pixmap = QPixmap(file_path)
+            if original_pixmap.isNull():
+                raise ValueError("无法读取图片文件，格式可能不支持或文件已损坏。")
+
+            # 显示原图
+            self._display_pixmap(original_pixmap)
+            self.log("✅ 图片加载成功，开始执行检测...")
+            self.status_bar.showMessage(f"当前图片：{os.path.basename(file_path)} | 状态：检测中")
+
+            # 【关键】强制刷新界面事件队列
+            # 确保在运行耗时的 model.predict 之前，UI 先显示出原图和"检测中"的状态
+            QApplication.processEvents()
+
+            # --- 第二步：执行检测 ---
+            # 调用你的 single_predict 函数
+            # 注意：如果检测非常慢，建议后续将此步骤移至 QThread 线程，避免界面假死
+            results, save_dir = single_predict(self.model, file_path)
+            data = self.extract_detection_details(results)
+            # 更新看板
+            self.stats_panel.lbl_total.setText(f"{data['total_count']}")
+            self.stats_panel.lbl_time.setText(f"耗时:{data['time_ms']}ms")
+            self.stats_panel.lbl_cats.setText(f"{data['class_counts']}")
+
+            # --- 第三步：构建结果图片路径并显示 ---
+            # 逻辑分析：
+            # 你的 single_predict 中设置了 save=True, project=..., experiment_name="single_predict"
+            # YOLOv8 默认会将结果图片保存在：project/experiment_name/ 目录下
+            # 且文件名通常与输入文件名保持一致 (例如 input.jpg -> output/input.jpg)
+
+            result_filename = os.path.basename(file_path)
+            result_image_path = os.path.join(save_dir, result_filename)
+
+            # 尝试加载结果图
+            if os.path.exists(result_image_path):
+                result_pixmap = QPixmap(result_image_path)
+                if not result_pixmap.isNull():
+                    # 成功加载，显示检测结果图
+                    self._display_pixmap(result_pixmap)
+                    self.log(f"✅ 检测完成！结果已显示。")
+                    self.log(f"📁 结果保存至：{result_image_path}")
+                    self.status_bar.showMessage(f"检测完成 | 结果：{result_filename}")
+                else:
+                    self.log(f"⚠️ 结果文件存在但无法加载 (可能文件损坏): {result_image_path}")
+                    self.status_bar.showMessage("检测完成 (图片加载失败)")
+            else:
+                # 如果默认路径找不到，启动备选方案
+                self.log(f"⚠️ 未在预期路径找到结果图：{result_image_path}")
+                self.log("🔍 正在尝试查找目录下最新的图片...")
+
+                if os.path.isdir(save_dir):
+                    # 获取目录下所有图片文件
+                    files = [
+                        os.path.join(save_dir, f)
+                        for f in os.listdir(save_dir)
+                        if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.webp'))
+                    ]
+
+                    if files:
+                        # 按修改时间排序，取最新的
+                        files.sort(key=os.path.getmtime, reverse=True)
+                        latest_file = files[0]
+
+                        # 确保不是原图本身 (虽然原图通常不在 save_dir，但以防万一)
+                        if os.path.abspath(latest_file) != os.path.abspath(file_path):
+                            alt_pixmap = QPixmap(latest_file)
+                            if not alt_pixmap.isNull():
+                                self._display_pixmap(alt_pixmap)
+                                self.log(f"✅ 已加载最新生成的结果图：{os.path.basename(latest_file)}")
+                                self.status_bar.showMessage(f"检测完成 (已加载：{os.path.basename(latest_file)})")
+                            else:
+                                self.status_bar.showMessage("检测完成 (未找到有效结果图)")
+                        else:
+                            self.status_bar.showMessage("检测完成 (未生成新图片)")
+                    else:
+                        self.status_bar.showMessage("检测完成 (目录为空)")
+                else:
+                    self.status_bar.showMessage("检测完成 (保存目录不存在)")
+
+
+        except Exception as e:
+            self.log(f"❌ 处理失败：{str(e)}")
+            QMessageBox.critical(self, "错误", f"无法完成检测:\n{str(e)}")
+            # 出错时尝试恢复显示原图
+            if 'original_pixmap' in locals():
+                self._display_pixmap(original_pixmap)
+
+    def open_video(self):
+        """
+        处理“打开视频”菜单动作。
+
+        弹出文件选择对话框让用户选择视频文件（支持 mp4, avi, mkv 等）。
+        选择后，更新界面状态提示视频已加载。
+        注意：实际的视频帧读取和播放需要结合 QThread + OpenCV 实现，此处为框架接入点。
+
+        Returns:
+            None
+        """
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择检测视频",
+            "",
+            "Video Files (*.mp4 *.avi *.mov *.mkv *.wmv)"
+        )
+
+        if file_path:
+            self.log(f"正在加载视频文件：{file_path} ...")
+
+            # 更新显示区域提示
+            self.display_label.setText(
+                f"🎬 视频已加载\n文件：{file_path.split('/')[-1]}\n\n自动执行检测")
+            self.display_label.setStyleSheet("""
+                   QLabel {
+                       background-color: #1a1a1a;
+                       border: 2px solid #2196F3;
+                       border-radius: 8px;
+                       color: #2196F3;
+                       font-size: 16px;
+                       padding: 20px;
+                   }
+               """)
+
+            self.log("✅ 视频加载成功。等待开始指令...")
+            self.status_bar.showMessage(f"当前视频：{file_path.split('/')[-1]}")
+
+            # 存储视频路径供后续线程使用
+            self.current_video_path = file_path
+
+            # todo:点击“开始检测”按钮时，应在此处启动 VideoThread(self.current_video_path)
+
+    def show_about(self):
+        """
+        显示“关于系统”对话框。
+
+        弹出 QMessageBox，展示软件版本、技术栈、开发者信息等元数据。
+
+        Returns:
+            None
+        """
+        QMessageBox.about(self, "关于系统",
+                          "<h3>快递分类管理系统 v2.0</h3>"
+                          "<p>基于 PySide6 和 YOLOv8 开发</p>")
+
+    def closeEvent(self, event):
+        """
+        重写窗口关闭事件处理函数。
+
+        在用户尝试关闭窗口时弹出确认对话框，防止误操作。
+        若用户确认退出，则记录日志并接受事件；否则忽略事件。
+
+        Args:
+            event (QCloseEvent): 关闭事件对象。
+
+        Returns:
+            None
+        """
+        reply = QMessageBox.question(self, '确认退出', '确定要退出系统吗？',
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self.log("系统正在安全关闭...")
+            event.accept()
+        else:
+            event.ignore()
+
+    def _display_pixmap(self, pixmap):
+        """
+        [PySide6] 辅助函数：统一处理图片的缩放、居中及样式设置
+        """
+        if pixmap.isNull():
+            return
+
+        label_size = self.display_label.size()
+
+        # 留出边距 (20px)，防止图片贴边
+        target_size = label_size - QSize(20, 20)
+
+        if target_size.width() > 0 and target_size.height() > 0:
+            scaled_pixmap = pixmap.scaled(
+                target_size,
+                Qt.AspectRatioMode.KeepAspectRatio,  # PySide6 枚举写法
+                Qt.TransformationMode.SmoothTransformation  # PySide6 枚举写法
+            )
+        else:
+            scaled_pixmap = pixmap
+
+        self.display_label.setPixmap(scaled_pixmap)
+        self.display_label.setAlignment(Qt.AlignmentFlag.AlignCenter)  # PySide6 枚举写法
+
+        # 设置统一的深色背景样式
+        self.display_label.setStyleSheet("""
+            QLabel {
+                background-color: #1a1a1a;
+                border: 1px solid #444;
+                border-radius: 8px;
+                color: #fff;
+            }
+        """)
+
+    # 提取results列表中的具体信息
+    def extract_detection_details(self, results: List) -> Dict[str, Any]:
+        """
+        从 YOLOv8 的 results 列表中提取详细检测信息。
+
+        参数:
+            results: model.predict() 返回的列表 (List[Results])
+
+        返回:
+            dict: 包含以下键的字典
+                - 'success': bool (是否成功提取)
+                - 'total_count': int (总目标数)
+                - 'class_counts': dict (各类别数量统计 {'person': 2, 'car': 1})
+                - 'targets': list (每个目标的详细信息列表)
+                - 'time_ms': float (总耗时，毫秒)
+                - 'error': str (如果失败，包含错误信息)
+        """
+        # 初始化返回结构
+        result_data = {
+            'success': False,
+            'total_count': 0,
+            'class_counts': {},
+            'targets': [],
+            'time_ms': 0.0,
+            'error': None
+        }
+
+        try:
+            # 1. 基础校验
+            if not results or len(results) == 0:
+                result_data['error'] = "Results 列表为空"
+                return result_data
+
+            # 假设只处理第一张图片 (单图预测场景)
+            # 如果是批量预测，可以遍历 results 列表
+            res = results[0]
+
+            # 2. 检查是否有检测结果 (boxes)
+            if res.boxes is None or len(res.boxes) == 0:
+                # 没有检测到目标，但这不算错误，只是数量为0
+                result_data['success'] = True
+                return result_data
+
+            # 3. 获取耗时 (speed 字典)
+            # speed 格式: {'preprocess': x, 'inference': y, 'postprocess': z} (单位 ms)
+            if hasattr(res, 'speed') and res.speed:
+                result_data['time_ms'] = sum(res.speed.values())
+            else:
+                result_data['time_ms'] = 0.0
+
+            # 4. 提取核心数据 (Tensor -> CPU -> Numpy)
+            # 确保在 CPU 上处理，避免 GPU 张量直接操作报错
+            boxes = res.boxes
+            cls_ids = boxes.cls.cpu().numpy().astype(int)  # 类别 ID
+            confidences = boxes.conf.cpu().numpy()  # 置信度
+            xyxy = boxes.xyxy.cpu().numpy()  # 坐标 [x1, y1, x2, y2]
+
+            # 获取类别名称映射字典 {id: name}
+            names_map = res.names if hasattr(res, 'names') else {}
+
+            # 5. 统计各类别数量
+            # 使用 Counter 统计 ID 频次，然后转换为名称
+            id_counts = Counter(cls_ids)
+            class_counts = {}
+            for cid, count in id_counts.items():
+                name = names_map.get(cid, f"Unknown_{cid}")
+                class_counts[name] = count
+
+            result_data['class_counts'] = class_counts
+            result_data['total_count'] = len(cls_ids)
+
+            # 6. 构建每个目标的详细列表
+            targets = []
+            for i in range(len(cls_ids)):
+                cid = cls_ids[i]
+                conf = float(confidences[i])
+                x1, y1, x2, y2 = map(float, xyxy[i])
+                name = names_map.get(cid, f"Unknown_{cid}")
+
+                target_info = {
+                    'index': i,
+                    'class_id': cid,
+                    'class_name': name,
+                    'confidence': conf,
+                    'confidence_percent': f"{conf * 100:.1f}%",
+                    'bbox': {
+                        'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2,
+                        'width': x2 - x1,
+                        'height': y2 - y1
+                    },
+                    'center': ((x1 + x2) / 2, (y1 + y2) / 2)
+                }
+                targets.append(target_info)
+
+            result_data['targets'] = targets
+            result_data['success'] = True
+
+        except Exception as e:
+            result_data['error'] = str(e)
+            # 可以在这里打印日志 self.log(f"提取数据出错: {e}")
+
+        return result_data
+
+
+if __name__ == "__main__":
+    # 启用高 DPI 缩放支持，防止高分屏模糊
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+
+    app = QApplication(sys.argv)
+
+    # 全局字体设置
+    font = QFont("Microsoft YaHei", 10)
+    app.setFont(font)
+
+    # 设置应用样式为 Fusion，确保跨平台一致性
+    app.setStyle("Fusion")
+
+    window = MainWindow()
+    window.show()
+
+    sys.exit(app.exec())

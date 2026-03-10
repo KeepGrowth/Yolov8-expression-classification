@@ -1,7 +1,7 @@
 # 快递分类管理系统 (Express Classification System)
 
 [![Python Version](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
-[![Framework](https://img.shields.io/badge/framework-PyTorch%20%7C%20Ultralytics-red.svg)](https://pytorch.org/)
+[![Yolov8](https://img.shields.io/badge/Yolov8-PyTorch%20%7C%20Ultralytics-red.svg)](https://pytorch.org/)
 [![GUI](https://img.shields.io/badge/GUI-PySide6-green.svg)](https://doc.qt.io/qtforpython/)
 [![License](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
@@ -12,6 +12,8 @@
 ---
 
 ## 📖 项目简介
+
+> **注：由于训练好的权重文件过大、适配此项目的YOLOV8标注好的数据集体积过大，无法上传，请联系微信traffic_zhang获取。**
 
 本系统旨在解决传统人工分拣效率低、易出错的问题。通过集成先进的目标检测算法 YOLOv8，系统能够高精度识别多种类型的快递包裹（如Box\Parcel等）。配合友好的图形用户界面 (GUI)，用户可轻松加载模型、输入媒体流并实时查看检测结果与统计报表。
 

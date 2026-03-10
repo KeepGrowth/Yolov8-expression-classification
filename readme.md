@@ -94,10 +94,6 @@ Express_Classification_System/
 确保已安装 Python 3.9 或更高版本。
 
 ```bash
-# 克隆项目 (或解压代码包)
-git clone <repository_url>
-cd Express_Classification_System
-
 # 创建虚拟环境 (推荐)
 python -m venv venv
 # Windows
@@ -156,14 +152,15 @@ python src/main.py
 
 ### 数据集配置 (`data/dataset.yaml`)
 ```yaml
-path: ./data  # 数据集根目录
-train: images/train
-val: images/val
-test: images/test
+# data.yaml
+path: D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\data\  # 数据集根目录 (可以是绝对路径)
+train: images/train  # 训练集图片相对路径
+val: images/val    # 验证集图片相对路径
 
+# 类别名称 (必须与标签中的 class_id 顺序一致)
 names:
-  0: Box      # 箱子
-  1: Parcel  # 包裹
+  0: Box
+  1: Parcel
 ```
 
 

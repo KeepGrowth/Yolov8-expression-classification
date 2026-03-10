@@ -7,7 +7,7 @@ from typing import List, Dict, Any
 
 import cv2
 import numpy as np
-# 【重要修正】在 PySide6 (Qt6) 中，QAction 必须从 QtGui 导入
+# 主界面
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QMenuBar, QMenu,
                                QLabel, QPushButton, QFrame, QTextEdit,

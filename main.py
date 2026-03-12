@@ -765,8 +765,6 @@ class MainWindow(QMainWindow):
             if not results or len(results) == 0:
                 result_data['error'] = "Results 列表为空"
                 return result_data
-
-            # 假设只处理第一张图片 (单图预测场景)
             # 如果是批量预测，可以遍历 results 列表
             res = results[0]
 

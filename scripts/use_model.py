@@ -11,19 +11,20 @@ def load_model(model_path):
 
 # 单张图片预测
 def single_predict(model: YOLO, image_path: str,
-                   project_path: str = r"D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\models\runs\detect"):
+                   project_path: str = r"D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\models\runs\detect",
+                   conf_threshold: float = 0.6
+                   ):
     """
     单张图片预测
-    :param model:
-    :param image_path:
-    :return:
+
     """
     results = model.predict(
         source=image_path,
         save=True,
         project=project_path,
         name="single_predict",
-        exist_ok=True
+        exist_ok=True,
+        conf=conf_threshold
     )
     save_dir = os.path.join(project_path, "single_predict")
     return results, save_dir

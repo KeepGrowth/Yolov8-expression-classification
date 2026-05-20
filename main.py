@@ -1,12 +1,15 @@
+import json
 import os
 import sys
 import time
-from collections import Counter
+import webbrowser
+from collections import Counter, defaultdict
 from datetime import datetime
 from typing import List, Dict, Any
 
 import cv2
 import numpy as np
+import uvicorn
 # 主界面
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QMenuBar, QMenu,
@@ -15,9 +18,90 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QProgressBar, QSizePolicy, QDialog, QFormLayout, QDoubleSpinBox)
 from PySide6.QtGui import QAction, QFont, QIcon, QColor, QPalette, QPixmap, QImage
 from PySide6.QtCore import Qt, QTimer, QSize, QThread, Signal
+from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import FileResponse
 
 from scripts import use_model
 from scripts.use_model import single_predict, single_video_predict
+from fastapi import FastAPI, Request, Body, Query, Path
+from fastapi.templating import Jinja2Templates
+
+from utils.crud import DetectionDB
+
+app = FastAPI()
+db = DetectionDB(host='192.168.1.86', user='root', password='mysql_bhjbrr', database='yolov8_records')
+
+
+# 2. 创建路由，返回模板
+@app.get("/ui")
+async def read_index():
+    return FileResponse("templates/index.html")  # 确保路径指向你的 html 文件
+
+
+@app.get("/list")
+async def add_records(
+        page: int = Query(1, description="当前页码", ge=1),  # 增加 ge=1 校验，页码不能小于1
+        page_size: int = Query(10, description="每页数量", alias='pageSize', ge=1, le=100),  # 修正description，并增加校验
+        class_name: str = Query(None, description="类别名称", alias='className'),
+):
+    # 1. 获取所有记录
+    result = db.get_all_records()
+
+    # 2. 根据类别名称筛选
+    if class_name:
+        result = result.loc[result['class_name'] == class_name]
+
+    # 3. 计算筛选后的总数
+    total = result.shape[0]
+
+    # 4. 进行分页
+    # 计算分页的起始和结束索引
+    start_idx = (page - 1) * page_size
+    end_idx = page * page_size
+    result = result.iloc[start_idx:end_idx]
+
+    # 5. 将结果转换为字典列表
+    records = result.to_dict(orient='records')
+
+    # 【修正】使用 json.dumps() 返回 JSON 字符串，而不是 json.dump()
+    # FastAPI 也可以直接返回 records 字典列表，它会自动处理序列化。
+    # 返回一个包含数据和总数的标准响应格式是更好的实践。
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "data": records
+    }
+
+
+@app.delete("/delete/{record_id}")
+async def delete_records(
+        record_id: int = Path(...),
+):
+    db.delete_record(record_id)
+    return {"message": "删除成功"}
+
+
+@app.put("/update")
+async def update_records(
+        record_id: int = Body(..., alias='recordId'),
+        new_quantity: int = Body(..., alias='newQuantity'),
+):
+    db.update_quantity(record_id, new_quantity)
+    return {"message": "更新成功"}
+
+
+# cors跨域中间件
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # 允许访问的源，开发允许所有，生产环境需要指定。
+    allow_credentials=False,  # 允许携带cookie
+    allow_methods=["*"],  # 允许所有请求方法
+    allow_headers=["*"],  # 允许所有请求头，token放置的地方。
+)
+
+# 1. 配置模板目录
+templates = Jinja2Templates(directory="templates")
 
 
 class CameraThread(QThread):
@@ -296,12 +380,14 @@ class MainWindow(QMainWindow):
         self.act_open_vid = QAction("🎬 打开视频", self)
         self.act_open_cam = QAction("📷 打开摄像头", self)
         self.act_batch = QAction("📑 批量处理", self)
+        self.parcel_control = QAction("📦 分类管理", self)
         self.act_exit = QAction("❌ 退出系统", self)
 
         file_menu.addAction(self.act_open_img)
         file_menu.addAction(self.act_open_vid)
         file_menu.addAction(self.act_open_cam)
         file_menu.addAction(self.act_batch)
+        file_menu.addAction(self.parcel_control)
         file_menu.addSeparator()
         file_menu.addAction(self.act_exit)
 
@@ -319,9 +405,19 @@ class MainWindow(QMainWindow):
         self.act_load_model.triggered.connect(self.load_model)
         self.act_open_cam.triggered.connect(self.open_camera)
         self.act_open_img.triggered.connect(self.open_image)
+        self.act_batch.triggered.connect(self.open_folder_batch)
         self.act_open_vid.triggered.connect(self.open_video)
+        self.parcel_control.triggered.connect(self.open_browser)
         self.act_exit.triggered.connect(self.close)
         self.act_about.triggered.connect(self.show_about)
+
+    # 打开网页
+    def open_browser(self):
+
+        # 使用 webbrowser 模块打开 URL
+        # webbrowser.open() 默认行为就是尝试在浏览器的新标签页中打开链接
+        webbrowser.open(
+            r'http://localhost:8081/ui')
 
     def init_central_widget(self):
         """
@@ -503,6 +599,135 @@ class MainWindow(QMainWindow):
 
         self.log("✅ 实时检测已启动 (3秒检测一次)")
 
+    def open_folder_batch(self):
+        """
+        [PySide6] 处理“打开文件夹批量检测”菜单动作。
+        流程：
+        1. 弹出对话框选择文件夹。
+        2. 获取文件夹内所有图片路径。
+        3. 循环执行模型检测。
+        4. 更新日志和统计信息。
+        5. 处理结束后，显示最后一张图片的结果。
+        """
+        # 1. 弹出文件夹选择对话框
+        folder_path = QFileDialog.getExistingDirectory(
+            self,
+            "选择包含图片的文件夹",
+            "D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\data\images\val"
+        )
+
+        if not folder_path:
+            return
+
+        self.log(f"📂 正在扫描文件夹：{folder_path} ...")
+
+        # 定义支持的图片后缀
+        valid_extensions = ('*.jpg', '*.jpeg', '*.png', '*.bmp', '*.webp')
+
+        # 2. 获取所有图片文件
+        import glob
+        import os
+
+        image_files = []
+
+        for ext in valid_extensions:
+            # 使用 glob 获取匹配的文件，os.path.join 确保路径正确
+            image_files.extend(glob.glob(os.path.join(folder_path, ext)))
+            # 同时也检查大写后缀 (可选，Windows通常不区分，但Linux区分)
+            image_files.extend(glob.glob(os.path.join(folder_path, ext.upper())))
+
+        # 去重并排序 (可选)
+        image_files = sorted(list(set(image_files)))
+
+        if not image_files:
+            QMessageBox.information(self, "提示", "该文件夹内没有找到支持的图片文件。")
+            return
+
+        self.log(f"🔍 发现 {len(image_files)} 张图片，开始批量检测...")
+        self.status_bar.showMessage(f"正在处理文件夹：共 {len(image_files)} 张图片")
+
+        # 禁用按钮防止重复点击 (假设你有 self.btn_open 或类似的控件)
+        # self.setEnabled(False)
+
+        total_count_all = 0
+        last_result_path = None
+        save_dir = None
+        class_count_dict = defaultdict(int)
+        total_consume_time = 0
+        try:
+            # 3. 循环处理每一张图片
+            for i, file_path in enumerate(image_files):
+                filename = os.path.basename(file_path)
+                self.log(f"[{i + 1}/{len(image_files)}] 正在处理：{filename} ...")
+
+                # 更新状态栏
+                self.status_bar.showMessage(f"处理中：{filename} ({i + 1}/{len(image_files)})")
+
+                # 【关键】强制刷新界面，让日志和状态栏动起来
+                QApplication.processEvents()
+
+                try:
+                    # 执行检测
+                    # 注意：这里假设 single_predict 返回的 save_dir 是一致的
+                    results, save_dir = single_predict(self.model, file_path)
+                    data = self.extract_detection_details(results)
+
+                    # 累积统计
+                    total_count_all += data['total_count']
+                    for key, value in data['class_counts'].items():
+                        class_count_dict[key] = class_count_dict.get(key, 0) + value
+                    total_consume_time += data['time_ms']
+
+                    # 构建结果图片路径 (逻辑同单图处理)
+                    result_filename = os.path.basename(file_path)
+                    result_image_path = os.path.join(save_dir, result_filename)
+                    if data['class_counts'].get('box'):
+                        db.add_record('box(纸箱)', file_type='图片', file_path=result_image_path,
+                                      quantity=data['class_counts']['box'], detection_time=datetime.now())
+                    if data['class_counts'].get('parcel'):
+                        db.add_record('parcel(异形包裹)', file_type='图片', file_path=result_image_path,
+                                      quantity=data['class_counts']['parcel'], detection_time=datetime.now())
+
+                    # 记录最后一个成功的路径，用于最后显示
+                    if os.path.exists(result_image_path):
+                        last_result_path = result_image_path
+
+
+                except Exception as e:
+                    self.log(f"❌ 图片处理失败 ({filename}): {str(e)}")
+                    continue
+
+            # --- 循环结束后的收尾工作 ---
+            self.stats_panel.lbl_cats.setText(f"{dict(class_count_dict)}")
+            self.log(f"✅ 批量检测全部完成！共处理 {len(image_files)} 张。")
+            self.log(f"📁 结果保存目录：{save_dir}")
+
+            # 更新看板 (这里显示的是最后一张图的详细数据，或者你可以修改为显示平均值/总和)
+            # 如果想显示总数，可以手动构造一个数据字典
+            self.stats_panel.lbl_total.setText(f"{total_count_all} (总计)")
+            self.stats_panel.lbl_time.setText(f"耗时:{np.round(total_consume_time, 2)}ms")
+            self.status_bar.showMessage("批量处理完成")
+
+            # 4. 显示最后一张结果图 (可选：也可以选择显示第一张，或者不显示)
+            if last_result_path:
+                result_pixmap = QPixmap(last_result_path)
+                if not result_pixmap.isNull():
+                    self._display_pixmap(result_pixmap)
+                    self.log(f"🖼️ 预览显示最后一张结果：{os.path.basename(last_result_path)}")
+                else:
+                    self.log("⚠️ 处理完成，但无法加载结果预览图。")
+            else:
+                self.log("⚠️ 处理完成，但未生成任何结果图片。")
+
+        except Exception as e:
+            self.log(f"❌ 批量处理发生严重错误：{str(e)}")
+            QMessageBox.critical(self, "错误", f"批量处理中断:\n{str(e)}")
+
+        finally:
+            # 恢复界面状态
+            # self.setEnabled(True)
+            pass
+
     def open_image(self):
         """
         [PySide6] 处理“打开图片”菜单动作。
@@ -542,7 +767,6 @@ class MainWindow(QMainWindow):
 
             # --- 第二步：执行检测 ---
             # 调用你的 single_predict 函数
-            # 注意：如果检测非常慢，建议后续将此步骤移至 QThread 线程，避免界面假死
             results, save_dir = single_predict(self.model, file_path)
             data = self.extract_detection_details(results)
             # 更新看板
@@ -604,6 +828,13 @@ class MainWindow(QMainWindow):
                         self.status_bar.showMessage("检测完成 (目录为空)")
                 else:
                     self.status_bar.showMessage("检测完成 (保存目录不存在)")
+            if data['class_counts'].get('box'):
+                db.add_record('box(纸箱)', file_type='图片', file_path=result_image_path,
+                              quantity=data['class_counts']['box'], detection_time=datetime.now())
+            if data['class_counts'].get('parcel'):
+                db.add_record('parcel(异形包裹)', file_type='图片', file_path=result_image_path,
+                              quantity=data['class_counts']['parcel'], detection_time=datetime.now())
+
 
 
         except Exception as e:
@@ -659,6 +890,12 @@ class MainWindow(QMainWindow):
                 self.stats_panel.lbl_total.setText(f"{data['total_count']}")
                 self.stats_panel.lbl_time.setText(f"耗时:{data['time_ms']}ms")
                 self.stats_panel.lbl_cats.setText(f"{data['class_counts']}")
+                if data['class_counts'].get('box'):
+                    db.add_record('box(纸箱)', file_type='图片', file_path=file_path,
+                                  quantity=data['class_counts']['box'], detection_time=datetime.now())
+                if data['class_counts'].get('parcel'):
+                    db.add_record('parcel(异形包裹)', file_type='图片', file_path=file_path,
+                                  quantity=data['class_counts']['parcel'], detection_time=datetime.now())
             self.log(
                 r"检测完毕！存储路径为：D:\MoonLightningProjects\yolov8_package_classification\express_classification_system\models\runs\detect")
 
@@ -855,6 +1092,7 @@ class MainWindow(QMainWindow):
         self.lbl_total.setText("0")
         self.lbl_stats.setText("-")
 
+    # 单帧检测
     def handle_frame_and_detect(self, q_image: QImage):
         """
         核心流程：接收帧 -> YOLO 推理 -> 绘制边框 -> 更新 UI
@@ -874,7 +1112,7 @@ class MainWindow(QMainWindow):
         try:
             # 假设 self.model 已经加载 (yolo = YOLO('model.pt'))
             # verbose=False 避免控制台刷屏
-            results = self.model.predict(source=frame_bgr, verbose=False, conf=0.25)
+            results = self.model.predict(source=frame_bgr, verbose=False, conf=0.6)
 
             # 提取数据 (调用你之前封装好的方法)
             # 注意：你的 extract_detection_details 可能需要微调以接受单张图的 results
@@ -888,9 +1126,12 @@ class MainWindow(QMainWindow):
                 stats_str = ", ".join([f"{k}: {v}" for k, v in data['class_counts'].items()])
                 self.log(stats_str if stats_str else "无目标")
 
-                # 记录日志 (可选，太频繁会卡，建议只在数量变化时打印，或者降低日志频率)
-                # if data['total_count'] > 0:
-                #     self.log(f"检测到 {data['total_count']} 个目标")
+                if data['class_counts'].get('box'):
+                    db.add_record('box(纸箱)', file_type='图片',
+                                  quantity=data['class_counts']['box'], detection_time=datetime.now())
+                if data['class_counts'].get('parcel'):
+                    db.add_record('parcel(异形包裹)', file_type='图片',
+                                  quantity=data['class_counts']['parcel'], detection_time=datetime.now())
             else:
                 self.log("解析错误")
 
